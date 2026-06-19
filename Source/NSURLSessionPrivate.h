@@ -42,11 +42,23 @@ extern NSString * GS_NSURLSESSION_DEBUG_KEY;
  *
  * We thus need to keep track of two dispatch sources. One may be set to NULL
  * if not used.
+ *
+ * The readSocketFD / writeSocketFD fields cache the file descriptor each
+ * source is monitoring, so _setSocket: can detect when libcurl re-registers
+ * the same socket (e.g. transitioning between CURL_POLL_OUT and CURL_POLL_IN
+ * after sending a TLS Finished) and reuse the existing dispatch source
+ * instead of cancelling and recreating it. Recreating a read source at
+ * exactly the moment the peer sends its reply races with the kernel's
+ * edge-triggered notification, and the new source can fail to fire -- which
+ * stalls the GnuTLS handshake mid-flight and causes the libcurl-gnutls
+ * pull-timeout (~100 ms) to expire before the response is read.
  */
 struct SourceInfo
 {
   dispatch_source_t readSocket;
   dispatch_source_t writeSocket;
+  curl_socket_t     readSocketFD;
+  curl_socket_t     writeSocketFD;
 };
 
 typedef NS_ENUM(NSInteger, GSURLSessionProperties)

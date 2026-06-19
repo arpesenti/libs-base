@@ -509,36 +509,49 @@ socket_callback(CURL * easy,           /* easy handle */
   /* Create a Reading Dispatch Source that listens on socket */
   if (CURL_POLL_IN == what || CURL_POLL_INOUT == what)
     {
-      /* Reset Dispatch Source if previously initialised */
-      if (sources->readSocket)
+      /* Only tear down and re-create the read source if libcurl has
+       * actually changed the socket, or if the source was cancelled by
+       * _removeSocket. The unconditional cancel-and-recreate pattern in the
+       * original code races with the kernel: while the new source is being
+       * registered the peer can deliver its reply, and the freshly-resumed
+       * level-triggered source then fails to fire -- leaving libcurl-gnutls
+       * blocked on its 100 ms pull-timeout during a TLS handshake. */
+      if (sources->readSocket && sources->readSocketFD == socket)
         {
-          dispatch_source_cancel(sources->readSocket);
-          dispatch_release(sources->readSocket);
-          sources->readSocket = NULL;
+          /* Source is already watching this socket; nothing to do. */
         }
-
-      NSDebugMLLog(
-        GS_NSURLSESSION_DEBUG_KEY,
-        @"Creating a reading dispatch source: socket=%d sources=%p what=%d",
-        socket,
-        sources,
-        what);
-
-      sources->readSocket = dispatch_source_create(
-        DISPATCH_SOURCE_TYPE_READ,
-        socket,
-        0,
-        _workQueue);
-      if (!sources->readSocket)
+      else
         {
+          if (sources->readSocket)
+            {
+              dispatch_source_cancel(sources->readSocket);
+              dispatch_release(sources->readSocket);
+              sources->readSocket = NULL;
+            }
+
           NSDebugMLLog(
             GS_NSURLSESSION_DEBUG_KEY,
-            @"Unable to create dispatch source for read socket!");
-          return -1;
-        }
-      dispatch_source_set_event_handler(
-        sources->readSocket,
-        ^{
+            @"Creating a reading dispatch source: socket=%d sources=%p what=%d",
+            socket,
+            sources,
+            what);
+
+          sources->readSocket = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_READ,
+            socket,
+            0,
+            _workQueue);
+          if (!sources->readSocket)
+            {
+              NSDebugMLLog(
+                GS_NSURLSESSION_DEBUG_KEY,
+                @"Unable to create dispatch source for read socket!");
+              sources->readSocketFD = -1;
+              return -1;
+            }
+          dispatch_source_set_event_handler(
+            sources->readSocket,
+            ^{
       int action;
 
       action = CURL_CSELECT_IN;
@@ -553,43 +566,62 @@ socket_callback(CURL * easy,           /* easy handle */
       }
     });
 
-      dispatch_resume(sources->readSocket);
+          dispatch_resume(sources->readSocket);
+          sources->readSocketFD = socket;
+        }
+    }
+  else
+    {
+      /* libcurl no longer wants read notifications on this socket. */
+      if (sources->readSocket)
+        {
+          dispatch_source_cancel(sources->readSocket);
+          dispatch_release(sources->readSocket);
+          sources->readSocket = NULL;
+          sources->readSocketFD = -1;
+        }
     }
 
   /* Create a Writing Dispatch Source that listens on socket */
   if (CURL_POLL_OUT == what || CURL_POLL_INOUT == what)
     {
-      /* Reset Dispatch Source if previously initialised */
-      if (sources->writeSocket)
+      if (sources->writeSocket && sources->writeSocketFD == socket)
         {
-          dispatch_source_cancel(sources->writeSocket);
-          dispatch_release(sources->writeSocket);
-          sources->writeSocket = NULL;
+          /* Source is already watching this socket; nothing to do. */
         }
-
-      NSDebugMLLog(
-        GS_NSURLSESSION_DEBUG_KEY,
-        @"Creating a writing dispatch source: socket=%d sources=%p what=%d",
-        socket,
-        sources,
-        what);
-
-      sources->writeSocket = dispatch_source_create(
-        DISPATCH_SOURCE_TYPE_WRITE,
-        socket,
-        0,
-        _workQueue);
-      if (!sources->writeSocket)
+      else
         {
+          if (sources->writeSocket)
+            {
+              dispatch_source_cancel(sources->writeSocket);
+              dispatch_release(sources->writeSocket);
+              sources->writeSocket = NULL;
+            }
+
           NSDebugMLLog(
             GS_NSURLSESSION_DEBUG_KEY,
-            @"Unable to create dispatch source for write socket!");
-          return -1;
-        }
+            @"Creating a writing dispatch source: socket=%d sources=%p what=%d",
+            socket,
+            sources,
+            what);
 
-      dispatch_source_set_event_handler(
-        sources->writeSocket,
-        ^{
+          sources->writeSocket = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_WRITE,
+            socket,
+            0,
+            _workQueue);
+          if (!sources->writeSocket)
+            {
+              NSDebugMLLog(
+                GS_NSURLSESSION_DEBUG_KEY,
+                @"Unable to create dispatch source for write socket!");
+              sources->writeSocketFD = -1;
+              return -1;
+            }
+
+          dispatch_source_set_event_handler(
+            sources->writeSocket,
+            ^{
       int action;
 
       action = CURL_CSELECT_OUT;
@@ -605,7 +637,19 @@ socket_callback(CURL * easy,           /* easy handle */
       }
     });
 
-      dispatch_resume(sources->writeSocket);
+          dispatch_resume(sources->writeSocket);
+          sources->writeSocketFD = socket;
+        }
+    }
+  else
+    {
+      if (sources->writeSocket)
+        {
+          dispatch_source_cancel(sources->writeSocket);
+          dispatch_release(sources->writeSocket);
+          sources->writeSocket = NULL;
+          sources->writeSocketFD = -1;
+        }
     }
 
   return 0;
